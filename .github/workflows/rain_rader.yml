@@ -220,9 +220,10 @@ jobs:
               if wind_kmh < 167: return "Very Severe Cyclone"
               if wind_kmh < 222: return "Ext. Severe Cyclone"
               return "Super Cyclone"
-          def make_alert(pct, lvl, strm, acc):
+          def make_alert(pct, lvl, wd, strm, acc):
               p_txt = "N/A" if pct == "" else f"{int(round(pct))}%"
               parts = [p_txt, lvl]
+              if wd != "" and wd is not None: parts.append(f"Wind {round(float(wd), 1):g} km/h")
               if strm and strm != "Normal": parts.append(strm)
               if acc != "": parts.append(f"Acc {acc}%")
               return " | ".join(parts)
@@ -308,8 +309,8 @@ jobs:
           d_ws = get_ws(src_ss, env("DAILY_TARGET_TAB", "Daily_Forecast"), 5000, 24)
           h_ws = get_ws(src_ss, env("HOURLY_TARGET_TAB", "Hourly_Forecast"), 10000, 22)
           t_ids = {t[1] for t in targets}
-          d_hdr = ["Row_ID", "UNIQUE ID", "Date", "Record_Type", "Rain_Chance_Pct", "Rain_mm", "Rain_Hours", "ECMWF_Pct", "ICON_Pct", "GFS_Pct", "Models_Agree", "Confidence", "ECMWF_mm", "ICON_mm", "GFS_mm", "Accuracy_Pct", "Rain_Level", "Rain_Alert", "Wind_kmh", "Gust_kmh", "Min_Pressure_hPa", "Storm_Risk"]
-          h_hdr = ["Row_ID", "UNIQUE ID", "DateTime", "Record_Type", "Rain_Chance_Pct", "Rain_mm", "ECMWF_Pct", "ICON_Pct", "GFS_Pct", "Models_Agree", "Confidence", "ECMWF_mm", "ICON_mm", "GFS_mm", "Accuracy_Pct", "Rain_Level", "Rain_Alert", "Wind_kmh", "Gust_kmh", "Pressure_hPa", "Storm_Risk"]
+          d_hdr = ["Row_ID", "UNIQUE ID", "Date", "Record_Type", "Rain_Chance_Pct", "Rain_mm", "Rain_Hours", "ECMWF_Pct", "ICON_Pct", "GFS_Pct", "Models_Agree", "Confidence", "ECMWF_mm", "ICON_mm", "GFS_mm", "Accuracy_Pct", "Rain_Level", "Wind_kmh", "Gust_kmh", "Min_Pressure_hPa", "Storm_Risk", "Rain_Alert"]
+          h_hdr = ["Row_ID", "UNIQUE ID", "DateTime", "Record_Type", "Rain_Chance_Pct", "Rain_mm", "ECMWF_Pct", "ICON_Pct", "GFS_Pct", "Models_Agree", "Confidence", "ECMWF_mm", "ICON_mm", "GFS_mm", "Accuracy_Pct", "Rain_Level", "Wind_kmh", "Gust_kmh", "Pressure_hPa", "Storm_Risk", "Rain_Alert"]
 
           od, oh = d_ws.get_all_values(), h_ws.get_all_values()
           keep_d = [r for r in od[1:] if len(r) > 1 and r[1] not in t_ids] if len(od) > 1 and od[0] == d_hdr else []
@@ -351,14 +352,14 @@ jobs:
                           for d, mm, hr in zip(ts, x.get("precipitation_sum", [0]*len(ts)), x.get("precipitation_hours", [0]*len(ts))):
                               if d_min <= d <= d_max and d not in seen_d:
                                   seen_d.add(d); lv = d_level(mm)
-                                  new_d.append([f"{uid}_D_{d}", uid, d, "Past (Archive)", "", fmt(mm), fmt(hr), "", "", "", "", "", "", "", "", "", lv, make_alert("", lv, "", ""), "", "", "", ""])
+                                  new_d.append([f"{uid}_D_{d}", uid, d, "Past (Archive)", "", fmt(mm), fmt(hr), "", "", "", "", "", "", "", "", "", lv, "", "", "", "", make_alert("", lv, "", "", "")])
                       if hp > 92:
                           x = ad.get("hourly", {}); ts = x.get("time", [])
                           for t, mm in zip(ts, x.get("precipitation", [0]*len(ts))):
                               dt = t.replace("T", " ")
                               if h_min <= dt <= h_max and dt not in seen_h:
                                   seen_h.add(dt); lv = h_level(mm)
-                                  new_h.append([f"{uid}_H_{dt.replace(' ','_').replace(':','')}", uid, dt, "Past (Archive)", "", fmt(mm), "", "", "", "", "", "", "", "", "", lv, make_alert("", lv, "", ""), "", "", "", ""])
+                                  new_h.append([f"{uid}_H_{dt.replace(' ','_').replace(':','')}", uid, dt, "Past (Archive)", "", fmt(mm), "", "", "", "", "", "", "", "", "", lv, "", "", "", "", make_alert("", lv, "", "", "")])
 
               if dp > 0 or df > 0:
                   x = fd.get("daily", {})
@@ -374,7 +375,7 @@ jobs:
                           ag, cf, acc = agree_conf_acc(pr)
                           lv, st = d_level(rmm), storm_risk(wd)
                           rt = "Past" if d < t_str else ("Today" if d == t_str else "Forecast")
-                          new_d.append([f"{uid}_D_{d}", uid, d, rt, pct, rmm, rhr, fmt(pr[0]), fmt(pr[1]), fmt(pr[2]), ag, cf, fmt(mm[0]), fmt(mm[1]), fmt(mm[2]), acc, lv, make_alert(pct, lv, st, acc), wd, gs, day_min_p.get(d, ""), st])
+                          new_d.append([f"{uid}_D_{d}", uid, d, rt, pct, rmm, rhr, fmt(pr[0]), fmt(pr[1]), fmt(pr[2]), ag, cf, fmt(mm[0]), fmt(mm[1]), fmt(mm[2]), acc, lv, wd, gs, day_min_p.get(d, ""), st, make_alert(pct, lv, wd, st, acc)])
 
               if hp > 0 or hf > 0:
                   for i, t in enumerate(hx.get("time", [])):
@@ -390,7 +391,7 @@ jobs:
                           ag, cf, acc = agree_conf_acc(pr)
                           lv, st = h_level(rmm), storm_risk(wd)
                           rt = "Past" if dt < cur_hr else ("Current" if dt == cur_hr else "Forecast")
-                          new_h.append([f"{uid}_H_{dt.replace(' ','_').replace(':','')}", uid, dt, rt, pct, rmm, fmt(pr[0]), fmt(pr[1]), fmt(pr[2]), ag, cf, fmt(mm[0]), fmt(mm[1]), fmt(mm[2]), acc, lv, make_alert(pct, lv, st, acc), wd, gs, ps, st])
+                          new_h.append([f"{uid}_H_{dt.replace(' ','_').replace(':','')}", uid, dt, rt, pct, rmm, fmt(pr[0]), fmt(pr[1]), fmt(pr[2]), ag, cf, fmt(mm[0]), fmt(mm[1]), fmt(mm[2]), acc, lv, wd, gs, ps, st, make_alert(pct, lv, wd, st, acc)])
 
               if c_name is not None and not enm:
                   nm = loc_name(lat, lon)
