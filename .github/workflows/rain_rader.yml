@@ -9,8 +9,8 @@ env:
   SOURCE_RANGE: 'B2:B6'
 
   TARGET_SHEET_ID: ''          # Blank = SOURCE_SHEET_ID hi use hoga
-  TARGET_TAB: 'LOCATION_NAMES'
-  TARGET_START_CELL: 'A2'      # Size SOURCE_RANGE ke hisab se auto-fit
+  TARGET_TAB: 'STATIC'
+  TARGET_START_CELL: 'C2'      # Size SOURCE_RANGE ke hisab se auto-fit
 
   ENABLE_FORECAST_SYNC: 'true' # Sirf location name ke liye 'false'
   FORECAST_STATIC_TAB: 'STATIC'
