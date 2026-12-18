@@ -1,4 +1,4 @@
-name: RAIN RADER - 3-Model Consensus Sync
+name: RAIN RADER - 3-Model + Alert & Cyclone Sync
 
 # ==========================================================
 # TOP CONFIG - Jab man ho sirf yahan values change karein
@@ -9,7 +9,7 @@ env:
   SOURCE_RANGE: 'B2:B6'
 
   TARGET_SHEET_ID: ''          # Blank = SOURCE_SHEET_ID hi use hoga
-  TARGET_TAB: 'STATIC'         # LOC_NAME column (alag tab chahiye toh 'LOCATION_NAMES')
+  TARGET_TAB: 'STATIC'         # LOC_NAME column (alag tab ke liye 'LOCATION_NAMES')
   TARGET_START_CELL: 'C2'      # Size SOURCE_RANGE ke hisab se auto-fit
 
   ENABLE_FORECAST_SYNC: 'true' # Sirf location name ke liye 'false'
@@ -19,11 +19,10 @@ env:
   DEFAULT_PAST_DAYS: '30'
   DEFAULT_FUTURE_DAYS: '16'
 
-  # 3-Model Consensus Weights (auto re-normalize jab koi model absent ho)
   WEIGHT_ECMWF: '0.45'
   WEIGHT_ICON: '0.30'
   WEIGHT_GFS: '0.25'
-  RAIN_THRESHOLD_PCT: '40'     # Models_Agree (e.g. 3/3) count karne ka threshold
+  RAIN_THRESHOLD_PCT: '40'
 
 on:
   schedule:
@@ -67,7 +66,7 @@ jobs:
       - name: Install dependencies
         run: pip install --quiet requests gspread google-auth
 
-      - name: Sync Location Names & 3-Model Rain Forecast
+      - name: Sync Location Names & 3-Model Alerts (DESC)
         env:
           GCP_SA_KEY: ${{ secrets.GCP_SA_KEY }}
           FALLBACK_SHEET_ID: ${{ secrets.SHEET_ID }}
@@ -120,7 +119,7 @@ jobs:
               try: lat, lon = float(a.strip()), float(b.strip())
               except ValueError: return None
               return (lat, lon) if (-90 <= lat <= 90 and -180 <= lon <= 180) else None
-          def get_json(url, params=None, headers=None, timeout=45, retries=3):
+          def get_json(url, params=None, headers=None, timeout=60, retries=3):
               err = None
               for i in range(retries):
                   try:
@@ -132,14 +131,21 @@ jobs:
                       err = e
                       if i < retries - 1: time.sleep((i + 1) * 2)
               raise err
-          def get_ws(ss, title, rows=2000, cols=16):
+          def get_ws(ss, title, rows=2000, cols=24):
               try: return ss.worksheet(title)
               except gspread.WorksheetNotFound: return ss.add_worksheet(title=title, rows=rows, cols=cols)
+          def sort_desc(rows):
+              out = sorted(rows, key=lambda r: r[1] if len(r) > 1 else "")
+              out.sort(key=lambda r: r[2] if len(r) > 2 else "", reverse=True)
+              return out
           def write_all(ws, rows):
               nr, nc = max(len(rows), 1), max((len(r) for r in rows), default=1)
               if ws.row_count < nr or ws.col_count < nc:
                   ws.resize(rows=max(ws.row_count, nr + 200), cols=max(ws.col_count, nc))
-              ws.clear(); ws.update(values=rows, range_name="A1", value_input_option="RAW")
+              ws.clear()
+              chunk = 1500
+              for s in range(0, len(rows), chunk):
+                  ws.update(values=rows[s:s + chunk], range_name=f"A{s + 1}", value_input_option="RAW")
           def rev_geo(lat, lon, gkey):
               if gkey:
                   try:
@@ -169,27 +175,61 @@ jobs:
 
           def m_val(block, base, model, idx):
               arr = block.get(f"{base}_{model}")
-              if arr is None or idx >= len(arr): return None
-              return arr[idx]
-
+              return arr[idx] if (arr is not None and idx < len(arr)) else None
           def w_avg(vals, dec=1):
               avail = [(w, v) for (_, w), v in zip(MODELS, vals) if v is not None]
               if not avail: return ""
               ws = sum(w for w, _ in avail)
               return round(sum(w * v for w, v in avail) / ws if ws > 0 else sum(v for _, v in avail) / len(avail), dec)
-
-          def agree_and_conf(probs):
+          def agree_conf_acc(probs):
               avail = [p for p in probs if p is not None]
               n = len(avail)
-              if n == 0: return "", ""
+              if n == 0: return "", "", ""
               ag = sum(1 for p in avail if p >= RAIN_THR)
               sp = max(avail) - min(avail)
               if n >= 2 and (ag == n or ag == 0) and sp <= 25: conf = "High"
               elif n >= 2 and sp <= 40: conf = "Medium"
               else: conf = "Low"
-              return f"{ag}/{n}", conf
-
+              mult = 1.0 if n == 3 else (0.8 if n == 2 else 0.5)
+              acc = int(round(min(95, max(15, (100 - sp * 0.8) * mult))))
+              return f"{ag}/{n}", conf, acc
+          def d_level(mm):
+              if mm == "" or mm is None or mm < 0.1: return "No Rain"
+              if mm < 2.5: return "Very Light"
+              if mm <= 15.5: return "Light (Low)"
+              if mm <= 64.4: return "Moderate (Medium)"
+              if mm <= 115.5: return "Heavy (High)"
+              if mm <= 204.4: return "Very Heavy (Severe)"
+              return "Extreme Rain"
+          def h_level(mm):
+              if mm == "" or mm is None or mm < 0.1: return "No Rain"
+              if mm < 1.0: return "Very Light"
+              if mm < 2.5: return "Light (Low)"
+              if mm < 10.0: return "Moderate (Medium)"
+              if mm < 30.0: return "Heavy (High)"
+              if mm < 50.0: return "Very Heavy (Severe)"
+              if mm < 100.0: return "Extreme Rain"
+              return "Cloudburst"
+          def storm_risk(wind_kmh):
+              if wind_kmh == "" or wind_kmh is None: return ""
+              if wind_kmh < 31: return "Normal"
+              if wind_kmh < 50: return "Depression"
+              if wind_kmh < 62: return "Deep Depression"
+              if wind_kmh < 89: return "Cyclonic Storm"
+              if wind_kmh < 118: return "Severe Cyclone"
+              if wind_kmh < 167: return "Very Severe Cyclone"
+              if wind_kmh < 222: return "Ext. Severe Cyclone"
+              return "Super Cyclone"
+          def make_alert(pct, lvl, strm, acc):
+              p_txt = "N/A" if pct == "" else f"{int(round(pct))}%"
+              parts = [p_txt, lvl]
+              if strm and strm != "Normal": parts.append(strm)
+              if acc != "": parts.append(f"Acc {acc}%")
+              return " | ".join(parts)
           def fmt(v): return "" if v is None else v
+          def safe_max(vals, dec=1):
+              av = [v for v in vals if v is not None]
+              return round(max(av), dec) if av else ""
 
           sa_raw = env("GCP_SA_KEY")
           if not sa_raw: raise SystemExit("ERROR: GCP_SA_KEY secret missing.")
@@ -228,14 +268,14 @@ jobs:
                   sr, sc = parse_cell(t_cell)
                   er, ec = sr + nr - 1, sc + nc - 1
                   out_rng = f"{rowcol_to_a1(sr, sc)}:{rowcol_to_a1(er, ec)}"
-                  tws = get_ws(tgt_ss, t_tab, max(1000, er + 100), max(20, ec + 5))
+                  tws = get_ws(tgt_ss, t_tab, max(1000, er + 100), max(24, ec + 5))
                   if tws.row_count < er or tws.col_count < ec:
                       tws.resize(rows=max(tws.row_count, er + 100), cols=max(tws.col_count, ec + 5))
                   tws.batch_clear([out_rng])
                   tws.update(values=grid, range_name=out_rng, value_input_option="RAW")
                   print(f"[Part 1] {s_tab}!{s_rng} -> {t_tab}!{out_rng} ({count} names).")
 
-          # PART 2: 3-Model Consensus Forecast + Past History
+          # PART 2: 3-Model Consensus + Accuracy + Rain Level + Wind/Cyclone Alert
           if env("ENABLE_FORECAST_SYNC", "true").lower() not in ("true", "1", "yes"):
               raise SystemExit(0)
 
@@ -265,11 +305,11 @@ jobs:
               targets.append((ri, uid, co[0], co[1], dp, df, hp, hf, enm))
           if not targets: print("No valid forecast rows."); raise SystemExit(0)
 
-          d_ws = get_ws(src_ss, env("DAILY_TARGET_TAB", "Daily_Forecast"), 5000, 16)
-          h_ws = get_ws(src_ss, env("HOURLY_TARGET_TAB", "Hourly_Forecast"), 10000, 15)
+          d_ws = get_ws(src_ss, env("DAILY_TARGET_TAB", "Daily_Forecast"), 5000, 24)
+          h_ws = get_ws(src_ss, env("HOURLY_TARGET_TAB", "Hourly_Forecast"), 10000, 22)
           t_ids = {t[1] for t in targets}
-          d_hdr = ["Row_ID", "UNIQUE ID", "Date", "Record_Type", "Rain_Chance_Pct", "Rain_mm", "Rain_Hours", "ECMWF_Pct", "ICON_Pct", "GFS_Pct", "Models_Agree", "Confidence", "ECMWF_mm", "ICON_mm", "GFS_mm"]
-          h_hdr = ["Row_ID", "UNIQUE ID", "DateTime", "Record_Type", "Rain_Chance_Pct", "Rain_mm", "ECMWF_Pct", "ICON_Pct", "GFS_Pct", "Models_Agree", "Confidence", "ECMWF_mm", "ICON_mm", "GFS_mm"]
+          d_hdr = ["Row_ID", "UNIQUE ID", "Date", "Record_Type", "Rain_Chance_Pct", "Rain_mm", "Rain_Hours", "ECMWF_Pct", "ICON_Pct", "GFS_Pct", "Models_Agree", "Confidence", "ECMWF_mm", "ICON_mm", "GFS_mm", "Accuracy_Pct", "Rain_Level", "Rain_Alert", "Wind_kmh", "Gust_kmh", "Min_Pressure_hPa", "Storm_Risk"]
+          h_hdr = ["Row_ID", "UNIQUE ID", "DateTime", "Record_Type", "Rain_Chance_Pct", "Rain_mm", "ECMWF_Pct", "ICON_Pct", "GFS_Pct", "Models_Agree", "Confidence", "ECMWF_mm", "ICON_mm", "GFS_mm", "Accuracy_Pct", "Rain_Level", "Rain_Alert", "Wind_kmh", "Gust_kmh", "Pressure_hPa", "Storm_Risk"]
 
           od, oh = d_ws.get_all_values(), h_ws.get_all_values()
           keep_d = [r for r in od[1:] if len(r) > 1 and r[1] not in t_ids] if len(od) > 1 and od[0] == d_hdr else []
@@ -281,15 +321,22 @@ jobs:
               if rp == 0 and rf == 0: continue
               fd = get_json("https://api.open-meteo.com/v1/forecast", {
                   "latitude": lat, "longitude": lon, "models": MODEL_IDS,
-                  "hourly": "precipitation_probability,precipitation",
-                  "daily": "precipitation_probability_max,precipitation_sum,precipitation_hours",
-                  "past_days": rp, "forecast_days": rf, "timezone": "auto",
+                  "hourly": "precipitation_probability,precipitation,wind_speed_10m,wind_gusts_10m,pressure_msl",
+                  "daily": "precipitation_probability_max,precipitation_sum,precipitation_hours,wind_speed_10m_max,wind_gusts_10m_max",
+                  "past_days": rp, "forecast_days": rf, "timezone": "auto", "wind_speed_unit": "kmh",
               }, timeout=60)
               now = datetime.now(timezone(timedelta(seconds=fd.get("utc_offset_seconds", 0))))
               today, t_str, cur_hr = now.date(), now.date().isoformat(), now.strftime("%Y-%m-%d %H:00")
               d_min, d_max = (today - timedelta(days=dp)).isoformat(), (today + timedelta(days=df - 1)).isoformat()
               h_min, h_max = (today - timedelta(days=hp)).isoformat() + " 00:00", (today + timedelta(days=hf - 1)).isoformat() + " 23:00"
-              seen_d, seen_h = set(), set()
+              seen_d, seen_h, day_min_p = set(), set(), {}
+
+              hx = fd.get("hourly", {})
+              for i, t in enumerate(hx.get("time", [])):
+                  p_avg = w_avg([m_val(hx, "pressure_msl", m, i) for m, _ in MODELS], 1)
+                  if p_avg != "":
+                      dk = t[:10]
+                      if dk not in day_min_p or p_avg < day_min_p[dk]: day_min_p[dk] = p_avg
 
               arch_days = max(dp if dp > 92 else 0, hp if hp > 92 else 0)
               if arch_days > 0:
@@ -303,15 +350,15 @@ jobs:
                           x = ad.get("daily", {}); ts = x.get("time", [])
                           for d, mm, hr in zip(ts, x.get("precipitation_sum", [0]*len(ts)), x.get("precipitation_hours", [0]*len(ts))):
                               if d_min <= d <= d_max and d not in seen_d:
-                                  seen_d.add(d)
-                                  new_d.append([f"{uid}_D_{d}", uid, d, "Past (Archive)", "", fmt(mm), fmt(hr), "", "", "", "", "", "", "", ""])
+                                  seen_d.add(d); lv = d_level(mm)
+                                  new_d.append([f"{uid}_D_{d}", uid, d, "Past (Archive)", "", fmt(mm), fmt(hr), "", "", "", "", "", "", "", "", "", lv, make_alert("", lv, "", ""), "", "", "", ""])
                       if hp > 92:
                           x = ad.get("hourly", {}); ts = x.get("time", [])
                           for t, mm in zip(ts, x.get("precipitation", [0]*len(ts))):
                               dt = t.replace("T", " ")
                               if h_min <= dt <= h_max and dt not in seen_h:
-                                  seen_h.add(dt)
-                                  new_h.append([f"{uid}_H_{dt.replace(' ','_').replace(':','')}", uid, dt, "Past (Archive)", "", fmt(mm), "", "", "", "", "", "", "", ""])
+                                  seen_h.add(dt); lv = h_level(mm)
+                                  new_h.append([f"{uid}_H_{dt.replace(' ','_').replace(':','')}", uid, dt, "Past (Archive)", "", fmt(mm), "", "", "", "", "", "", "", "", "", lv, make_alert("", lv, "", ""), "", "", "", ""])
 
               if dp > 0 or df > 0:
                   x = fd.get("daily", {})
@@ -321,21 +368,29 @@ jobs:
                           pr = [m_val(x, "precipitation_probability_max", m, i) for m, _ in MODELS]
                           mm = [m_val(x, "precipitation_sum", m, i) for m, _ in MODELS]
                           hr = [m_val(x, "precipitation_hours", m, i) for m, _ in MODELS]
-                          ag, cf = agree_and_conf(pr)
+                          wd = safe_max([m_val(x, "wind_speed_10m_max", m, i) for m, _ in MODELS])
+                          gs = safe_max([m_val(x, "wind_gusts_10m_max", m, i) for m, _ in MODELS])
+                          pct, rmm, rhr = w_avg(pr, 1), w_avg(mm, 2), w_avg(hr, 1)
+                          ag, cf, acc = agree_conf_acc(pr)
+                          lv, st = d_level(rmm), storm_risk(wd)
                           rt = "Past" if d < t_str else ("Today" if d == t_str else "Forecast")
-                          new_d.append([f"{uid}_D_{d}", uid, d, rt, w_avg(pr, 1), w_avg(mm, 2), w_avg(hr, 1), fmt(pr[0]), fmt(pr[1]), fmt(pr[2]), ag, cf, fmt(mm[0]), fmt(mm[1]), fmt(mm[2])])
+                          new_d.append([f"{uid}_D_{d}", uid, d, rt, pct, rmm, rhr, fmt(pr[0]), fmt(pr[1]), fmt(pr[2]), ag, cf, fmt(mm[0]), fmt(mm[1]), fmt(mm[2]), acc, lv, make_alert(pct, lv, st, acc), wd, gs, day_min_p.get(d, ""), st])
 
               if hp > 0 or hf > 0:
-                  x = fd.get("hourly", {})
-                  for i, t in enumerate(x.get("time", [])):
+                  for i, t in enumerate(hx.get("time", [])):
                       dt = t.replace("T", " ")
                       if h_min <= dt <= h_max and dt not in seen_h:
                           seen_h.add(dt)
-                          pr = [m_val(x, "precipitation_probability", m, i) for m, _ in MODELS]
-                          mm = [m_val(x, "precipitation", m, i) for m, _ in MODELS]
-                          ag, cf = agree_and_conf(pr)
+                          pr = [m_val(hx, "precipitation_probability", m, i) for m, _ in MODELS]
+                          mm = [m_val(hx, "precipitation", m, i) for m, _ in MODELS]
+                          wd = safe_max([m_val(hx, "wind_speed_10m", m, i) for m, _ in MODELS])
+                          gs = safe_max([m_val(hx, "wind_gusts_10m", m, i) for m, _ in MODELS])
+                          ps = w_avg([m_val(hx, "pressure_msl", m, i) for m, _ in MODELS], 1)
+                          pct, rmm = w_avg(pr, 1), w_avg(mm, 2)
+                          ag, cf, acc = agree_conf_acc(pr)
+                          lv, st = h_level(rmm), storm_risk(wd)
                           rt = "Past" if dt < cur_hr else ("Current" if dt == cur_hr else "Forecast")
-                          new_h.append([f"{uid}_H_{dt.replace(' ','_').replace(':','')}", uid, dt, rt, w_avg(pr, 1), w_avg(mm, 2), fmt(pr[0]), fmt(pr[1]), fmt(pr[2]), ag, cf, fmt(mm[0]), fmt(mm[1]), fmt(mm[2])])
+                          new_h.append([f"{uid}_H_{dt.replace(' ','_').replace(':','')}", uid, dt, rt, pct, rmm, fmt(pr[0]), fmt(pr[1]), fmt(pr[2]), ag, cf, fmt(mm[0]), fmt(mm[1]), fmt(mm[2]), acc, lv, make_alert(pct, lv, st, acc), wd, gs, ps, st])
 
               if c_name is not None and not enm:
                   nm = loc_name(lat, lon)
@@ -344,9 +399,9 @@ jobs:
                   upds.append({"range": rowcol_to_a1(ri, c_upd + 1), "values": [[now.strftime("%Y-%m-%d %H:%M:%S")]]})
               time.sleep(0.5)
 
-          write_all(d_ws, [d_hdr] + keep_d + new_d)
-          write_all(h_ws, [h_hdr] + keep_h + new_h)
+          write_all(d_ws, [d_hdr] + sort_desc(keep_d + new_d))
+          write_all(h_ws, [h_hdr] + sort_desc(keep_h + new_h))
           if upds: st_ws.batch_update(upds, value_input_option="RAW")
-          print(f"[Part 2 - 3 Models] {len(targets)} loc(s): {len(new_d)} daily, {len(new_h)} hourly.")
+          print(f"[Part 2 - DESC] {len(targets)} loc(s): {len(new_d)} daily, {len(new_h)} hourly.")
           EOF
 # END_OF_WORKFLOW
