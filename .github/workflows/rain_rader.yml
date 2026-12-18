@@ -1,4 +1,4 @@
-name: RAIN RADER - Location Names & Forecast Sync
+name: RAIN RADER - 3-Model Consensus Sync
 
 # ==========================================================
 # TOP CONFIG - Jab man ho sirf yahan values change karein
@@ -9,7 +9,7 @@ env:
   SOURCE_RANGE: 'B2:B6'
 
   TARGET_SHEET_ID: ''          # Blank = SOURCE_SHEET_ID hi use hoga
-  TARGET_TAB: 'STATIC'
+  TARGET_TAB: 'STATIC'         # LOC_NAME column (alag tab chahiye toh 'LOCATION_NAMES')
   TARGET_START_CELL: 'C2'      # Size SOURCE_RANGE ke hisab se auto-fit
 
   ENABLE_FORECAST_SYNC: 'true' # Sirf location name ke liye 'false'
@@ -18,6 +18,12 @@ env:
   HOURLY_TARGET_TAB: 'Hourly_Forecast'
   DEFAULT_PAST_DAYS: '30'
   DEFAULT_FUTURE_DAYS: '16'
+
+  # 3-Model Consensus Weights (auto re-normalize jab koi model absent ho)
+  WEIGHT_ECMWF: '0.45'
+  WEIGHT_ICON: '0.30'
+  WEIGHT_GFS: '0.25'
+  RAIN_THRESHOLD_PCT: '40'     # Models_Agree (e.g. 3/3) count karne ka threshold
 
 on:
   schedule:
@@ -41,7 +47,7 @@ on:
         required: false
         default: ''
       target_start_cell:
-        description: 'Override Target Start Cell e.g. A2 (optional)'
+        description: 'Override Target Start Cell e.g. C2 (optional)'
         required: false
         default: ''
       unique_id:
@@ -61,7 +67,7 @@ jobs:
       - name: Install dependencies
         run: pip install --quiet requests gspread google-auth
 
-      - name: Sync Location Names & Rain Forecast
+      - name: Sync Location Names & 3-Model Rain Forecast
         env:
           GCP_SA_KEY: ${{ secrets.GCP_SA_KEY }}
           FALLBACK_SHEET_ID: ${{ secrets.SHEET_ID }}
@@ -80,87 +86,60 @@ jobs:
           from gspread.utils import rowcol_to_a1
           from google.oauth2.service_account import Credentials
 
-          def env(k, d=""):
-              return (os.environ.get(k) or d).strip()
-
+          def env(k, d=""): return (os.environ.get(k) or d).strip()
+          def to_int(v, d):
+              try: return int(float(str(v or "").strip())) if str(v or "").strip() else d
+              except ValueError: return d
+          def to_flt(v, d):
+              try: return float(str(v or "").strip()) if str(v or "").strip() else d
+              except ValueError: return d
           def sheet_id_of(v):
               m = re.search(r"/spreadsheets/d/([a-zA-Z0-9-_]+)", str(v or "").strip())
               return m.group(1) if m else str(v or "").strip()
-
-          def to_int(v, d):
-              try:
-                  s = str(v or "").strip()
-                  return int(float(s)) if s else d
-              except ValueError:
-                  return d
-
           def col_num(s):
               n = 0
-              for ch in s.upper():
-                  n = n * 26 + (ord(ch) - 64)
+              for ch in s.upper(): n = n * 26 + (ord(ch) - 64)
               return n
-
           def parse_shape(rng):
               parts = rng.strip().replace("$", "").split(":")
               rx = re.compile(r"^([A-Za-z]+)(\d+)$")
               m1 = rx.match(parts[0].strip())
-              if not m1:
-                  return None
-              if len(parts) == 1:
-                  return (1, 1)
+              if not m1: return None
+              if len(parts) == 1: return (1, 1)
               m2 = rx.match(parts[1].strip())
-              if not m2:
-                  return None
+              if not m2: return None
               return (abs(int(m2.group(2)) - int(m1.group(2))) + 1, abs(col_num(m2.group(1)) - col_num(m1.group(1))) + 1)
-
           def parse_cell(ref):
               m = re.match(r"^([A-Za-z]+)(\d+)$", ref.split(":")[0].replace("$", "").strip())
-              if not m:
-                  raise SystemExit(f"Invalid TARGET_START_CELL: '{ref}'")
+              if not m: raise SystemExit(f"Invalid TARGET_START_CELL: '{ref}'")
               return int(m.group(2)), col_num(m.group(1))
-
           def parse_coords(txt):
               s = str(txt or "").strip()
-              if "," not in s:
-                  return None
+              if "," not in s: return None
               a, b = s.split(",", 1)
-              try:
-                  lat, lon = float(a.strip()), float(b.strip())
-              except ValueError:
-                  return None
+              try: lat, lon = float(a.strip()), float(b.strip())
+              except ValueError: return None
               return (lat, lon) if (-90 <= lat <= 90 and -180 <= lon <= 180) else None
-
           def get_json(url, params=None, headers=None, timeout=45, retries=3):
               err = None
               for i in range(retries):
                   try:
                       r = requests.get(url, params=params, headers=headers, timeout=timeout)
                       if r.status_code == 429 or r.status_code >= 500:
-                          err = requests.HTTPError(f"HTTP {r.status_code}")
-                          time.sleep((i + 1) * 3)
-                          continue
-                      r.raise_for_status()
-                      return r.json()
+                          err = requests.HTTPError(f"HTTP {r.status_code}"); time.sleep((i + 1) * 3); continue
+                      r.raise_for_status(); return r.json()
                   except Exception as e:
                       err = e
-                      if i < retries - 1:
-                          time.sleep((i + 1) * 2)
+                      if i < retries - 1: time.sleep((i + 1) * 2)
               raise err
-
-          def get_ws(ss, title, rows=2000, cols=15):
-              try:
-                  return ss.worksheet(title)
-              except gspread.WorksheetNotFound:
-                  return ss.add_worksheet(title=title, rows=rows, cols=cols)
-
+          def get_ws(ss, title, rows=2000, cols=16):
+              try: return ss.worksheet(title)
+              except gspread.WorksheetNotFound: return ss.add_worksheet(title=title, rows=rows, cols=cols)
           def write_all(ws, rows):
-              nr = max(len(rows), 1)
-              nc = max((len(r) for r in rows), default=1)
+              nr, nc = max(len(rows), 1), max((len(r) for r in rows), default=1)
               if ws.row_count < nr or ws.col_count < nc:
                   ws.resize(rows=max(ws.row_count, nr + 200), cols=max(ws.col_count, nc))
-              ws.clear()
-              ws.update(values=rows, range_name="A1", value_input_option="RAW")
-
+              ws.clear(); ws.update(values=rows, range_name="A1", value_input_option="RAW")
           def rev_geo(lat, lon, gkey):
               if gkey:
                   try:
@@ -168,30 +147,54 @@ jobs:
                       if d.get("status") == "OK" and d.get("results"):
                           comps = d["results"][0].get("address_components", [])
                           find = lambda *ts: next((c.get("long_name", "") for t in ts for c in comps if t in c.get("types", [])), "")
-                          place = find("locality", "sublocality_level_1", "sublocality", "administrative_area_level_3", "administrative_area_level_2")
-                          state = find("administrative_area_level_1")
-                          return ", ".join(x for x in (place, state) if x) or d["results"][0].get("formatted_address", "")
-                      print(f"Google Geocode status ({lat},{lon}): {d.get('status')}")
-                  except Exception as e:
-                      print(f"Google Geocode error ({lat},{lon}): {e}")
+                          p = find("locality", "sublocality_level_1", "sublocality", "administrative_area_level_3", "administrative_area_level_2")
+                          return ", ".join(x for x in (p, find("administrative_area_level_1")) if x) or d["results"][0].get("formatted_address", "")
+                  except Exception as e: print(f"Google Geocode error ({lat},{lon}): {e}")
                   return ""
               try:
                   d = get_json("https://nominatim.openstreetmap.org/reverse", {"lat": lat, "lon": lon, "format": "jsonv2", "accept-language": "en"}, {"User-Agent": "RainRaderApp/1.0 (https://github.com/PRASAD360)"}, timeout=20, retries=2)
                   ad = d.get("address", {})
-                  place = ad.get("village") or ad.get("town") or ad.get("city") or ad.get("suburb") or ad.get("county") or ad.get("state_district") or ""
-                  return ", ".join(x for x in (place, ad.get("state", "")) if x) or d.get("display_name", "")
-              except Exception as e:
-                  print(f"Nominatim error ({lat},{lon}): {e}")
-                  return ""
-              finally:
-                  time.sleep(1.1)
+                  p = ad.get("village") or ad.get("town") or ad.get("city") or ad.get("suburb") or ad.get("county") or ad.get("state_district") or ""
+                  return ", ".join(x for x in (p, ad.get("state", "")) if x) or d.get("display_name", "")
+              except Exception as e: print(f"Nominatim error ({lat},{lon}): {e}"); return ""
+              finally: time.sleep(1.1)
+
+          MODELS = [
+              ("ecmwf_ifs025", max(0.0, to_flt(env("WEIGHT_ECMWF"), 0.45))),
+              ("icon_seamless", max(0.0, to_flt(env("WEIGHT_ICON"), 0.30))),
+              ("gfs_seamless", max(0.0, to_flt(env("WEIGHT_GFS"), 0.25))),
+          ]
+          MODEL_IDS = ",".join(m for m, _ in MODELS)
+          RAIN_THR = to_flt(env("RAIN_THRESHOLD_PCT"), 40.0)
+
+          def m_val(block, base, model, idx):
+              arr = block.get(f"{base}_{model}")
+              if arr is None or idx >= len(arr): return None
+              return arr[idx]
+
+          def w_avg(vals, dec=1):
+              avail = [(w, v) for (_, w), v in zip(MODELS, vals) if v is not None]
+              if not avail: return ""
+              ws = sum(w for w, _ in avail)
+              return round(sum(w * v for w, v in avail) / ws if ws > 0 else sum(v for _, v in avail) / len(avail), dec)
+
+          def agree_and_conf(probs):
+              avail = [p for p in probs if p is not None]
+              n = len(avail)
+              if n == 0: return "", ""
+              ag = sum(1 for p in avail if p >= RAIN_THR)
+              sp = max(avail) - min(avail)
+              if n >= 2 and (ag == n or ag == 0) and sp <= 25: conf = "High"
+              elif n >= 2 and sp <= 40: conf = "Medium"
+              else: conf = "Low"
+              return f"{ag}/{n}", conf
+
+          def fmt(v): return "" if v is None else v
 
           sa_raw = env("GCP_SA_KEY")
-          if not sa_raw:
-              raise SystemExit("ERROR: GCP_SA_KEY secret missing.")
+          if not sa_raw: raise SystemExit("ERROR: GCP_SA_KEY secret missing.")
           src_sid = sheet_id_of(env("IN_SOURCE_SHEET_ID") or env("SOURCE_SHEET_ID") or env("FALLBACK_SHEET_ID"))
-          if not src_sid:
-              raise SystemExit("ERROR: SOURCE_SHEET_ID missing.")
+          if not src_sid: raise SystemExit("ERROR: SOURCE_SHEET_ID missing.")
           tgt_sid = sheet_id_of(env("TARGET_SHEET_ID") or src_sid)
           gkey = env("GMAPS_API_KEY")
 
@@ -203,16 +206,12 @@ jobs:
           geo_cache = {}
           def loc_name(lat, lon):
               k = (round(lat, 5), round(lon, 5))
-              if k not in geo_cache:
-                  geo_cache[k] = rev_geo(lat, lon, gkey)
+              if k not in geo_cache: geo_cache[k] = rev_geo(lat, lon, gkey)
               return geo_cache[k]
 
           # PART 1: SOURCE_TAB!SOURCE_RANGE -> TARGET_TAB!TARGET_START_CELL
-          s_tab = env("IN_SOURCE_TAB") or env("SOURCE_TAB")
-          s_rng = env("IN_SOURCE_RANGE") or env("SOURCE_RANGE")
-          t_tab = env("IN_TARGET_TAB") or env("TARGET_TAB")
-          t_cell = env("IN_TARGET_START_CELL") or env("TARGET_START_CELL")
-
+          s_tab, s_rng = env("IN_SOURCE_TAB") or env("SOURCE_TAB"), env("IN_SOURCE_RANGE") or env("SOURCE_RANGE")
+          t_tab, t_cell = env("IN_TARGET_TAB") or env("TARGET_TAB"), env("IN_TARGET_START_CELL") or env("TARGET_START_CELL")
           if s_tab and s_rng and t_tab and t_cell:
               raw = src_ss.worksheet(s_tab).get(s_rng, value_render_option="FORMATTED_VALUE")
               shp = parse_shape(s_rng)
@@ -220,13 +219,11 @@ jobs:
               if nr > 0 and nc > 0:
                   grid, count = [], 0
                   for r in range(nr):
-                      rr = raw[r] if r < len(raw) else []
-                      out = []
+                      rr, out = (raw[r] if r < len(raw) else []), []
                       for c in range(nc):
                           co = parse_coords(rr[c] if c < len(rr) else "")
                           nm = loc_name(co[0], co[1]) if co else ""
-                          count += 1 if nm else 0
-                          out.append(nm)
+                          count += 1 if nm else 0; out.append(nm)
                       grid.append(out)
                   sr, sc = parse_cell(t_cell)
                   er, ec = sr + nr - 1, sc + nc - 1
@@ -238,137 +235,118 @@ jobs:
                   tws.update(values=grid, range_name=out_rng, value_input_option="RAW")
                   print(f"[Part 1] {s_tab}!{s_rng} -> {t_tab}!{out_rng} ({count} names).")
 
-          # PART 2: Rain Forecast + Past History
+          # PART 2: 3-Model Consensus Forecast + Past History
           if env("ENABLE_FORECAST_SYNC", "true").lower() not in ("true", "1", "yes"):
               raise SystemExit(0)
 
-          def_past = max(0, to_int(env("DEFAULT_PAST_DAYS"), 30))
-          def_fut = min(16, max(0, to_int(env("DEFAULT_FUTURE_DAYS"), 16)))
+          def_past, def_fut = max(0, to_int(env("DEFAULT_PAST_DAYS"), 30)), min(16, max(0, to_int(env("DEFAULT_FUTURE_DAYS"), 16)))
           st_ws = src_ss.worksheet(env("FORECAST_STATIC_TAB", "STATIC"))
           st_rows = st_ws.get_all_values()
-          if len(st_rows) < 2:
-              print("STATIC tab empty.")
-              raise SystemExit(0)
+          if len(st_rows) < 2: raise SystemExit(0)
 
           hmap = {h.strip().upper(): i for i, h in enumerate(st_rows[0])}
           c_uid = hmap.get("UNIQUE ID", hmap.get("UNIQUE_ID", 0))
           c_loc = hmap.get("STATIC_LOC", 1)
-          c_past = hmap.get("MAX_PAST_DAYS", hmap.get("MAX_PAST"))
-          c_fut = hmap.get("MAX_FUTURE_DAYS", hmap.get("MAX_FUTURE"))
-          c_hp = hmap.get("HOURLY_PAST_DAYS")
-          c_hf = hmap.get("HOURLY_FUTURE_DAYS")
-          c_name = hmap.get("LOC_NAME", hmap.get("LOCATION_NAME"))
-          c_upd = hmap.get("LAST_UPDATED")
+          c_past, c_fut = hmap.get("MAX_PAST_DAYS", hmap.get("MAX_PAST")), hmap.get("MAX_FUTURE_DAYS", hmap.get("MAX_FUTURE"))
+          c_hp, c_hf = hmap.get("HOURLY_PAST_DAYS"), hmap.get("HOURLY_FUTURE_DAYS")
+          c_name, c_upd = hmap.get("LOC_NAME", hmap.get("LOCATION_NAME")), hmap.get("LAST_UPDATED")
           only_uid = env("IN_TARGET_UID")
 
           targets = []
           for ri, row in enumerate(st_rows[1:], start=2):
               uid = row[c_uid].strip() if len(row) > c_uid else ""
               co = parse_coords(row[c_loc] if len(row) > c_loc else "")
-              if not uid or not co or (only_uid and uid != only_uid):
-                  continue
+              if not uid or not co or (only_uid and uid != only_uid): continue
               dp = max(0, to_int(row[c_past] if c_past is not None and len(row) > c_past else "", def_past))
               df = min(16, max(0, to_int(row[c_fut] if c_fut is not None and len(row) > c_fut else "", def_fut)))
               hp = max(0, to_int(row[c_hp] if c_hp is not None and len(row) > c_hp else "", dp))
               hf = min(16, max(0, to_int(row[c_hf] if c_hf is not None and len(row) > c_hf else "", df)))
               enm = row[c_name].strip() if c_name is not None and len(row) > c_name else ""
               targets.append((ri, uid, co[0], co[1], dp, df, hp, hf, enm))
+          if not targets: print("No valid forecast rows."); raise SystemExit(0)
 
-          if not targets:
-              print("No valid forecast rows.")
-              raise SystemExit(0)
-
-          d_ws = get_ws(src_ss, env("DAILY_TARGET_TAB", "Daily_Forecast"), 5000, 8)
-          h_ws = get_ws(src_ss, env("HOURLY_TARGET_TAB", "Hourly_Forecast"), 10000, 7)
+          d_ws = get_ws(src_ss, env("DAILY_TARGET_TAB", "Daily_Forecast"), 5000, 16)
+          h_ws = get_ws(src_ss, env("HOURLY_TARGET_TAB", "Hourly_Forecast"), 10000, 15)
           t_ids = {t[1] for t in targets}
-          d_hdr = ["Row_ID", "UNIQUE ID", "Date", "Record_Type", "Rain_Chance_Pct", "Rain_mm", "Rain_Hours"]
-          h_hdr = ["Row_ID", "UNIQUE ID", "DateTime", "Record_Type", "Rain_Chance_Pct", "Rain_mm"]
+          d_hdr = ["Row_ID", "UNIQUE ID", "Date", "Record_Type", "Rain_Chance_Pct", "Rain_mm", "Rain_Hours", "ECMWF_Pct", "ICON_Pct", "GFS_Pct", "Models_Agree", "Confidence", "ECMWF_mm", "ICON_mm", "GFS_mm"]
+          h_hdr = ["Row_ID", "UNIQUE ID", "DateTime", "Record_Type", "Rain_Chance_Pct", "Rain_mm", "ECMWF_Pct", "ICON_Pct", "GFS_Pct", "Models_Agree", "Confidence", "ECMWF_mm", "ICON_mm", "GFS_mm"]
 
-          od = d_ws.get_all_values()
-          oh = h_ws.get_all_values()
-          keep_d = [r for r in od[1:] if len(r) > 1 and r[1] not in t_ids] if len(od) > 1 else []
-          keep_h = [r for r in oh[1:] if len(r) > 1 and r[1] not in t_ids] if len(oh) > 1 else []
+          od, oh = d_ws.get_all_values(), h_ws.get_all_values()
+          keep_d = [r for r in od[1:] if len(r) > 1 and r[1] not in t_ids] if len(od) > 1 and od[0] == d_hdr else []
+          keep_h = [r for r in oh[1:] if len(r) > 1 and r[1] not in t_ids] if len(oh) > 1 and oh[0] == h_hdr else []
           new_d, new_h, upds = [], [], []
 
           for ri, uid, lat, lon, dp, df, hp, hf, enm in targets:
               rp, rf = min(max(dp, hp), 92), max(df, hf)
-              if rp == 0 and rf == 0:
-                  continue
+              if rp == 0 and rf == 0: continue
               fd = get_json("https://api.open-meteo.com/v1/forecast", {
-                  "latitude": lat, "longitude": lon,
+                  "latitude": lat, "longitude": lon, "models": MODEL_IDS,
                   "hourly": "precipitation_probability,precipitation",
                   "daily": "precipitation_probability_max,precipitation_sum,precipitation_hours",
-                  "current": "precipitation",
                   "past_days": rp, "forecast_days": rf, "timezone": "auto",
-              })
+              }, timeout=60)
               now = datetime.now(timezone(timedelta(seconds=fd.get("utc_offset_seconds", 0))))
-              today = now.date()
-              t_str = today.isoformat()
-              cur_raw = fd.get("current", {}).get("time", "")
-              cur_hr = (cur_raw[:13].replace("T", " ") + ":00") if len(cur_raw) >= 13 else now.strftime("%Y-%m-%d %H:00")
-
+              today, t_str, cur_hr = now.date(), now.date().isoformat(), now.strftime("%Y-%m-%d %H:00")
               d_min, d_max = (today - timedelta(days=dp)).isoformat(), (today + timedelta(days=df - 1)).isoformat()
               h_min, h_max = (today - timedelta(days=hp)).isoformat() + " 00:00", (today + timedelta(days=hf - 1)).isoformat() + " 23:00"
               seen_d, seen_h = set(), set()
 
               arch_days = max(dp if dp > 92 else 0, hp if hp > 92 else 0)
               if arch_days > 0:
-                  a_start = max(date(1940, 1, 1), today - timedelta(days=arch_days))
-                  a_end = today - timedelta(days=93)
+                  a_start, a_end = max(date(1940, 1, 1), today - timedelta(days=arch_days)), today - timedelta(days=93)
                   if a_start <= a_end:
                       ap = {"latitude": lat, "longitude": lon, "start_date": a_start.isoformat(), "end_date": a_end.isoformat(), "timezone": "auto"}
-                      if dp > 92:
-                          ap["daily"] = "precipitation_sum,precipitation_hours"
-                      if hp > 92:
-                          ap["hourly"] = "precipitation"
+                      if dp > 92: ap["daily"] = "precipitation_sum,precipitation_hours"
+                      if hp > 92: ap["hourly"] = "precipitation"
                       ad = get_json("https://archive-api.open-meteo.com/v1/archive", ap, timeout=60)
                       if dp > 92:
-                          x = ad.get("daily", {})
-                          ts = x.get("time", [])
-                          for d, mm, hr in zip(ts, x.get("precipitation_sum", [0] * len(ts)), x.get("precipitation_hours", [0] * len(ts))):
+                          x = ad.get("daily", {}); ts = x.get("time", [])
+                          for d, mm, hr in zip(ts, x.get("precipitation_sum", [0]*len(ts)), x.get("precipitation_hours", [0]*len(ts))):
                               if d_min <= d <= d_max and d not in seen_d:
                                   seen_d.add(d)
-                                  new_d.append([f"{uid}_D_{d}", uid, d, "Past (Archive)", "", mm if mm is not None else 0, hr if hr is not None else 0])
+                                  new_d.append([f"{uid}_D_{d}", uid, d, "Past (Archive)", "", fmt(mm), fmt(hr), "", "", "", "", "", "", "", ""])
                       if hp > 92:
-                          x = ad.get("hourly", {})
-                          ts = x.get("time", [])
-                          for t, mm in zip(ts, x.get("precipitation", [0] * len(ts))):
+                          x = ad.get("hourly", {}); ts = x.get("time", [])
+                          for t, mm in zip(ts, x.get("precipitation", [0]*len(ts))):
                               dt = t.replace("T", " ")
                               if h_min <= dt <= h_max and dt not in seen_h:
                                   seen_h.add(dt)
-                                  new_h.append([f"{uid}_H_{dt.replace(' ', '_').replace(':', '')}", uid, dt, "Past (Archive)", "", mm if mm is not None else 0])
+                                  new_h.append([f"{uid}_H_{dt.replace(' ','_').replace(':','')}", uid, dt, "Past (Archive)", "", fmt(mm), "", "", "", "", "", "", "", ""])
 
               if dp > 0 or df > 0:
                   x = fd.get("daily", {})
-                  ts = x.get("time", [])
-                  for d, pr, mm, hr in zip(ts, x.get("precipitation_probability_max", [None] * len(ts)), x.get("precipitation_sum", [0] * len(ts)), x.get("precipitation_hours", [0] * len(ts))):
+                  for i, d in enumerate(x.get("time", [])):
                       if d_min <= d <= d_max and d not in seen_d:
                           seen_d.add(d)
+                          pr = [m_val(x, "precipitation_probability_max", m, i) for m, _ in MODELS]
+                          mm = [m_val(x, "precipitation_sum", m, i) for m, _ in MODELS]
+                          hr = [m_val(x, "precipitation_hours", m, i) for m, _ in MODELS]
+                          ag, cf = agree_and_conf(pr)
                           rt = "Past" if d < t_str else ("Today" if d == t_str else "Forecast")
-                          new_d.append([f"{uid}_D_{d}", uid, d, rt, pr if pr is not None else "", mm if mm is not None else 0, hr if hr is not None else 0])
+                          new_d.append([f"{uid}_D_{d}", uid, d, rt, w_avg(pr, 1), w_avg(mm, 2), w_avg(hr, 1), fmt(pr[0]), fmt(pr[1]), fmt(pr[2]), ag, cf, fmt(mm[0]), fmt(mm[1]), fmt(mm[2])])
 
               if hp > 0 or hf > 0:
                   x = fd.get("hourly", {})
-                  ts = x.get("time", [])
-                  for t, pr, mm in zip(ts, x.get("precipitation_probability", [None] * len(ts)), x.get("precipitation", [0] * len(ts))):
+                  for i, t in enumerate(x.get("time", [])):
                       dt = t.replace("T", " ")
                       if h_min <= dt <= h_max and dt not in seen_h:
                           seen_h.add(dt)
+                          pr = [m_val(x, "precipitation_probability", m, i) for m, _ in MODELS]
+                          mm = [m_val(x, "precipitation", m, i) for m, _ in MODELS]
+                          ag, cf = agree_and_conf(pr)
                           rt = "Past" if dt < cur_hr else ("Current" if dt == cur_hr else "Forecast")
-                          new_h.append([f"{uid}_H_{dt.replace(' ', '_').replace(':', '')}", uid, dt, rt, pr if pr is not None else "", mm if mm is not None else 0])
+                          new_h.append([f"{uid}_H_{dt.replace(' ','_').replace(':','')}", uid, dt, rt, w_avg(pr, 1), w_avg(mm, 2), fmt(pr[0]), fmt(pr[1]), fmt(pr[2]), ag, cf, fmt(mm[0]), fmt(mm[1]), fmt(mm[2])])
 
               if c_name is not None and not enm:
                   nm = loc_name(lat, lon)
-                  if nm:
-                      upds.append({"range": rowcol_to_a1(ri, c_name + 1), "values": [[nm]]})
+                  if nm: upds.append({"range": rowcol_to_a1(ri, c_name + 1), "values": [[nm]]})
               if c_upd is not None:
                   upds.append({"range": rowcol_to_a1(ri, c_upd + 1), "values": [[now.strftime("%Y-%m-%d %H:%M:%S")]]})
               time.sleep(0.5)
 
           write_all(d_ws, [d_hdr] + keep_d + new_d)
           write_all(h_ws, [h_hdr] + keep_h + new_h)
-          if upds:
-              st_ws.batch_update(upds, value_input_option="RAW")
-          print(f"[Part 2] {len(targets)} loc(s): {len(new_d)} daily, {len(new_h)} hourly.")
+          if upds: st_ws.batch_update(upds, value_input_option="RAW")
+          print(f"[Part 2 - 3 Models] {len(targets)} loc(s): {len(new_d)} daily, {len(new_h)} hourly.")
           EOF
 # END_OF_WORKFLOW
