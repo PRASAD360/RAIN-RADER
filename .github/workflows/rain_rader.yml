@@ -1,63 +1,57 @@
 name: RAIN RADER - Location Names & Forecast Sync
 
-# =====================================================================
-# ⚙️ TOP CONFIG — Jab man ho sirf yahan values change karein
-# =====================================================================
+# ==========================================================
+# TOP CONFIG - Jab man ho sirf yahan values change karein
+# ==========================================================
 env:
-  # --- 1) Source (Jahan se coordinates read karne hain) ---
-  SOURCE_SHEET_ID: '1B532eBZRm0XvGUWdUW2Wk-7rlLoY_4G_gc8lLoI3z8M'   # Sheet ID ya poora URL dono chalega
+  SOURCE_SHEET_ID: '1B532eBZRm0XvGUWdUW2Wk-7rlLoY_4G_gc8lLoI3z8M'
   SOURCE_TAB: 'STATIC'
   SOURCE_RANGE: 'B2:B6'
 
-  # --- 2) Target (Jahan location names overwrite karne hain) ---
-  TARGET_SHEET_ID: ''          # Blank chhodenge toh SOURCE_SHEET_ID hi use hoga
+  TARGET_SHEET_ID: ''          # Blank = SOURCE_SHEET_ID hi use hoga
   TARGET_TAB: 'LOCATION_NAMES'
-  TARGET_START_CELL: 'A2'      # Example: 'A2' ya 'F2' (size SOURCE_RANGE ke hisab se auto-fit hoga)
+  TARGET_START_CELL: 'A2'      # Size SOURCE_RANGE ke hisab se auto-fit
 
-  # --- 3) Rain Forecast Sync Settings ---
-  ENABLE_FORECAST_SYNC: 'true'         # Sirf location name sync chahiye toh 'false' karein
+  ENABLE_FORECAST_SYNC: 'true' # Sirf location name ke liye 'false'
   FORECAST_STATIC_TAB: 'STATIC'
   DAILY_TARGET_TAB: 'Daily_Forecast'
   HOURLY_TARGET_TAB: 'Hourly_Forecast'
   DEFAULT_PAST_DAYS: '30'
   DEFAULT_FUTURE_DAYS: '16'
-# =====================================================================
 
 on:
   schedule:
-    # Har 3 ghante mein auto run (UTC)
     - cron: '0 */3 * * *'
   workflow_dispatch:
     inputs:
       source_sheet_id:
-        description: 'Optional override: Source Sheet ID (blank = top config)'
+        description: 'Override Source Sheet ID (optional)'
         required: false
         default: ''
       source_tab:
-        description: 'Optional override: Source Tab (blank = top config)'
+        description: 'Override Source Tab (optional)'
         required: false
         default: ''
       source_range:
-        description: 'Optional override: Source Range e.g. B2:B6 (blank = top config)'
+        description: 'Override Source Range e.g. B2:B6 (optional)'
         required: false
         default: ''
       target_tab:
-        description: 'Optional override: Target Tab (blank = top config)'
+        description: 'Override Target Tab (optional)'
         required: false
         default: ''
       target_start_cell:
-        description: 'Optional override: Target Start Cell e.g. A2 (blank = top config)'
+        description: 'Override Target Start Cell e.g. A2 (optional)'
         required: false
         default: ''
       unique_id:
-        description: 'Sirf ek UNIQUE ID forecast sync (blank = sabhi rows)'
+        description: 'Sirf ek UNIQUE ID sync (blank = sabhi)'
         required: false
         default: ''
 
 jobs:
   sync-all:
     runs-on: ubuntu-latest
-
     steps:
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -69,12 +63,9 @@ jobs:
 
       - name: Sync Location Names & Rain Forecast
         env:
-          # --- GitHub Secrets ---
           GCP_SA_KEY: ${{ secrets.GCP_SA_KEY }}
-          FALLBACK_SHEET_ID: ${{ secrets.SHEET_ID }}        # Optional agar SOURCE_SHEET_ID blank rakhein
-          GMAPS_API_KEY: ${{ secrets.GMAPS_API_KEY }}       # Optional (blank = free OpenStreetMap Nominatim)
-
-          # --- Manual workflow_dispatch overrides (blank = upar wala top env:) ---
+          FALLBACK_SHEET_ID: ${{ secrets.SHEET_ID }}
+          GMAPS_API_KEY: ${{ secrets.GMAPS_API_KEY }}
           IN_SOURCE_SHEET_ID: ${{ github.event.inputs.source_sheet_id }}
           IN_SOURCE_TAB: ${{ github.event.inputs.source_tab }}
           IN_SOURCE_RANGE: ${{ github.event.inputs.source_range }}
@@ -83,279 +74,301 @@ jobs:
           IN_TARGET_UID: ${{ github.event.inputs.unique_id }}
         run: |
           python - << 'EOF'
-          import os
-          import re
-          import json
-          import time
+          import os, re, json, time
           from datetime import datetime, timezone, timedelta, date
-          import requests
-          import gspread
+          import requests, gspread
           from gspread.utils import rowcol_to_a1
           from google.oauth2.service_account import Credentials
 
-          def extract_sheet_id(val):
-              s = str(val or "").strip()
-              m = re.search(r"/spreadsheets/d/([a-zA-Z0-9-_]+)", s)
-              return m.group(1) if m else s
+          def env(k, d=""):
+              return (os.environ.get(k) or d).strip()
 
-          def to_int(val, default):
-              s = str(val or "").strip()
-              if not s:
-                  return default
+          def sheet_id_of(v):
+              m = re.search(r"/spreadsheets/d/([a-zA-Z0-9-_]+)", str(v or "").strip())
+              return m.group(1) if m else str(v or "").strip()
+
+          def to_int(v, d):
               try:
-                  return int(float(s))
+                  s = str(v or "").strip()
+                  return int(float(s)) if s else d
               except ValueError:
-                  return default
+                  return d
 
-          def fetch_json_with_retry(url, params=None, headers=None, timeout=45, retries=3):
-              last_err = None
-              for attempt in range(retries):
+          def col_num(s):
+              n = 0
+              for ch in s.upper():
+                  n = n * 26 + (ord(ch) - 64)
+              return n
+
+          def parse_shape(rng):
+              parts = rng.strip().replace("$", "").split(":")
+              rx = re.compile(r"^([A-Za-z]+)(\d+)$")
+              m1 = rx.match(parts[0].strip())
+              if not m1:
+                  return None
+              if len(parts) == 1:
+                  return (1, 1)
+              m2 = rx.match(parts[1].strip())
+              if not m2:
+                  return None
+              return (abs(int(m2.group(2)) - int(m1.group(2))) + 1, abs(col_num(m2.group(1)) - col_num(m1.group(1))) + 1)
+
+          def parse_cell(ref):
+              m = re.match(r"^([A-Za-z]+)(\d+)$", ref.split(":")[0].replace("$", "").strip())
+              if not m:
+                  raise SystemExit(f"Invalid TARGET_START_CELL: '{ref}'")
+              return int(m.group(2)), col_num(m.group(1))
+
+          def parse_coords(txt):
+              s = str(txt or "").strip()
+              if "," not in s:
+                  return None
+              a, b = s.split(",", 1)
+              try:
+                  lat, lon = float(a.strip()), float(b.strip())
+              except ValueError:
+                  return None
+              return (lat, lon) if (-90 <= lat <= 90 and -180 <= lon <= 180) else None
+
+          def get_json(url, params=None, headers=None, timeout=45, retries=3):
+              err = None
+              for i in range(retries):
                   try:
-                      res = requests.get(url, params=params, headers=headers, timeout=timeout)
-                      if res.status_code == 429 or res.status_code >= 500:
-                          wait = (attempt + 1) * 3
-                          print(f"HTTP {res.status_code}, retrying in {wait}s...")
-                          time.sleep(wait)
-                          last_err = requests.HTTPError(f"HTTP {res.status_code}")
+                      r = requests.get(url, params=params, headers=headers, timeout=timeout)
+                      if r.status_code == 429 or r.status_code >= 500:
+                          err = requests.HTTPError(f"HTTP {r.status_code}")
+                          time.sleep((i + 1) * 3)
                           continue
-                      res.raise_for_status()
-                      return res.json()
+                      r.raise_for_status()
+                      return r.json()
                   except Exception as e:
-                      last_err = e
-                      if attempt < retries - 1:
-                          time.sleep((attempt + 1) * 2)
-              raise last_err
+                      err = e
+                      if i < retries - 1:
+                          time.sleep((i + 1) * 2)
+              raise err
 
-          def get_or_create_ws(ss, title, rows=2000, cols=15):
+          def get_ws(ss, title, rows=2000, cols=15):
               try:
                   return ss.worksheet(title)
               except gspread.WorksheetNotFound:
                   return ss.add_worksheet(title=title, rows=rows, cols=cols)
 
-          def write_table(ws, all_rows):
-              needed_rows = max(len(all_rows), 1)
-              needed_cols = max((len(r) for r in all_rows), default=1)
-              if ws.row_count < needed_rows or ws.col_count < needed_cols:
-                  ws.resize(
-                      rows=max(ws.row_count, needed_rows + 200),
-                      cols=max(ws.col_count, needed_cols),
-                  )
+          def write_all(ws, rows):
+              nr = max(len(rows), 1)
+              nc = max((len(r) for r in rows), default=1)
+              if ws.row_count < nr or ws.col_count < nc:
+                  ws.resize(rows=max(ws.row_count, nr + 200), cols=max(ws.col_count, nc))
               ws.clear()
-              ws.update(values=all_rows, range_name="A1", value_input_option="RAW")
+              ws.update(values=rows, range_name="A1", value_input_option="RAW")
 
-          def col_to_num(col_str):
-              num = 0
-              for ch in col_str.upper():
-                  num = num * 26 + (ord(ch) - ord("A") + 1)
-              return num
-
-          def parse_bounded_shape(a1_range):
-              clean = a1_range.strip().replace("$", "")
-              parts = clean.split(":")
-              cell_re = re.compile(r"^([A-Za-z]+)(\d+)$")
-
-              m1 = cell_re.match(parts[0].strip())
-              if not m1:
-                  return None
-              c1, r1 = col_to_num(m1.group(1)), int(m1.group(2))
-              if len(parts) == 1:
-                  return (1, 1)
-
-              m2 = cell_re.match(parts[1].strip())
-              if not m2:
-                  return None
-              c2, r2 = col_to_num(m2.group(1)), int(m2.group(2))
-              return (abs(r2 - r1) + 1, abs(c2 - c1) + 1)
-
-          def parse_start_cell(cell_ref):
-              clean = str(cell_ref or "").strip().split(":")[0].replace("$", "")
-              m = re.match(r"^([A-Za-z]+)(\d+)$", clean)
-              if not m:
-                  raise SystemExit(
-                      f"ERROR: Invalid TARGET_START_CELL '{cell_ref}'. Example: 'A2' ya 'F2'."
-                  )
-              return int(m.group(2)), col_to_num(m.group(1))
-
-          def parse_coords(cell_text):
-              s = str(cell_text or "").strip()
-              if not s or "," not in s:
-                  return None
-              first, second = s.split(",", 1)
-              try:
-                  # Default order: Latitude, Longitude (AppSheet LatLong format)
-                  lat, lon = float(first.strip()), float(second.strip())
-              except ValueError:
-                  return None
-              if not (-90 <= lat <= 90 and -180 <= lon <= 180):
-                  return None
-              return (lat, lon)
-
-          def reverse_geocode(lat, lon, gmaps_key):
-              # Option A: Google Geocoding API (agar GMAPS_API_KEY secret set ho)
-              if gmaps_key:
-                  url = "https://maps.googleapis.com/maps/api/geocode/json"
-                  params = {"latlng": f"{lat},{lon}", "key": gmaps_key, "language": "en"}
+          def rev_geo(lat, lon, gkey):
+              if gkey:
                   try:
-                      data = fetch_json_with_retry(url, params=params, timeout=20, retries=2)
-                      if data.get("status") == "OK" and data.get("results"):
-                          comps = data["results"][0].get("address_components", [])
-
-                          def find_comp(*types):
-                              for t in types:
-                                  for c in comps:
-                                      if t in c.get("types", []):
-                                          return c.get("long_name", "")
-                              return ""
-
-                          place = find_comp(
-                              "locality",
-                              "sublocality_level_1",
-                              "sublocality",
-                              "administrative_area_level_3",
-                              "administrative_area_level_2",
-                          )
-                          state = find_comp("administrative_area_level_1")
-                          label = ", ".join(x for x in [place, state] if x)
-                          return label or data["results"][0].get("formatted_address", "")
-                      print(f"Google Geocoding status for {lat},{lon}: {data.get('status')}")
-                      return ""
+                      d = get_json("https://maps.googleapis.com/maps/api/geocode/json", {"latlng": f"{lat},{lon}", "key": gkey, "language": "en"}, timeout=20, retries=2)
+                      if d.get("status") == "OK" and d.get("results"):
+                          comps = d["results"][0].get("address_components", [])
+                          find = lambda *ts: next((c.get("long_name", "") for t in ts for c in comps if t in c.get("types", [])), "")
+                          place = find("locality", "sublocality_level_1", "sublocality", "administrative_area_level_3", "administrative_area_level_2")
+                          state = find("administrative_area_level_1")
+                          return ", ".join(x for x in (place, state) if x) or d["results"][0].get("formatted_address", "")
+                      print(f"Google Geocode status ({lat},{lon}): {d.get('status')}")
                   except Exception as e:
-                      print(f"Google Geocoding error for {lat},{lon}: {e}")
-                      return ""
-
-              # Option B (Free default): OpenStreetMap Nominatim (API key ki zaroorat nahi)
-              url = "https://nominatim.openstreetmap.org/reverse"
-              params = {"lat": lat, "lon": lon, "format": "jsonv2", "accept-language": "en"}
-              headers = {"User-Agent": "RainRaderApp/1.0 (https://github.com/PRASAD360)"}
+                      print(f"Google Geocode error ({lat},{lon}): {e}")
+                  return ""
               try:
-                  data = fetch_json_with_retry(url, params=params, headers=headers, timeout=20, retries=2)
-                  addr = data.get("address", {})
-                  place = (
-                      addr.get("village")
-                      or addr.get("town")
-                      or addr.get("city")
-                      or addr.get("suburb")
-                      or addr.get("county")
-                      or addr.get("state_district")
-                      or ""
-                  )
-                  state = addr.get("state", "")
-                  label = ", ".join(x for x in [place, state] if x)
-                  return label or data.get("display_name", "")
+                  d = get_json("https://nominatim.openstreetmap.org/reverse", {"lat": lat, "lon": lon, "format": "jsonv2", "accept-language": "en"}, {"User-Agent": "RainRaderApp/1.0 (https://github.com/PRASAD360)"}, timeout=20, retries=2)
+                  ad = d.get("address", {})
+                  place = ad.get("village") or ad.get("town") or ad.get("city") or ad.get("suburb") or ad.get("county") or ad.get("state_district") or ""
+                  return ", ".join(x for x in (place, ad.get("state", "")) if x) or d.get("display_name", "")
               except Exception as e:
-                  print(f"Nominatim error for {lat},{lon}: {e}")
+                  print(f"Nominatim error ({lat},{lon}): {e}")
                   return ""
               finally:
-                  time.sleep(1.1)  # Nominatim rate limit ke liye
+                  time.sleep(1.1)
 
-          # --- 0. Config resolve & Google Sheets connect ---
-          sa_raw = (os.environ.get("GCP_SA_KEY") or "").strip()
+          sa_raw = env("GCP_SA_KEY")
           if not sa_raw:
-              raise SystemExit("ERROR: GCP_SA_KEY GitHub Secret set nahi hai.")
+              raise SystemExit("ERROR: GCP_SA_KEY secret missing.")
+          src_sid = sheet_id_of(env("IN_SOURCE_SHEET_ID") or env("SOURCE_SHEET_ID") or env("FALLBACK_SHEET_ID"))
+          if not src_sid:
+              raise SystemExit("ERROR: SOURCE_SHEET_ID missing.")
+          tgt_sid = sheet_id_of(env("TARGET_SHEET_ID") or src_sid)
+          gkey = env("GMAPS_API_KEY")
 
-          src_sheet_id = extract_sheet_id(
-              (os.environ.get("IN_SOURCE_SHEET_ID") or "").strip()
-              or (os.environ.get("SOURCE_SHEET_ID") or "").strip()
-              or (os.environ.get("FALLBACK_SHEET_ID") or "").strip()
-          )
-          if not src_sheet_id:
-              raise SystemExit("ERROR: SOURCE_SHEET_ID (ya SHEET_ID secret) set nahi hai.")
-
-          tgt_sheet_id = extract_sheet_id(
-              (os.environ.get("TARGET_SHEET_ID") or "").strip() or src_sheet_id
-          )
-
-          src_tab = ((os.environ.get("IN_SOURCE_TAB") or "").strip() or (os.environ.get("SOURCE_TAB") or "").strip())
-          src_range = ((os.environ.get("IN_SOURCE_RANGE") or "").strip() or (os.environ.get("SOURCE_RANGE") or "").strip())
-          tgt_tab = ((os.environ.get("IN_TARGET_TAB") or "").strip() or (os.environ.get("TARGET_TAB") or "").strip())
-          tgt_start_cell = (
-              (os.environ.get("IN_TARGET_START_CELL") or "").strip()
-              or (os.environ.get("TARGET_START_CELL") or "").strip()
-          )
-          gmaps_key = (os.environ.get("GMAPS_API_KEY") or "").strip()
-
-          creds_dict = json.loads(sa_raw)
-          creds = Credentials.from_service_account_info(
-              creds_dict, scopes=["https://www.googleapis.com/auth/spreadsheets"]
-          )
+          creds = Credentials.from_service_account_info(json.loads(sa_raw), scopes=["https://www.googleapis.com/auth/spreadsheets"])
           gc = gspread.authorize(creds)
-          src_ss = gc.open_by_key(src_sheet_id)
-          tgt_ss = src_ss if tgt_sheet_id == src_sheet_id else gc.open_by_key(tgt_sheet_id)
+          src_ss = gc.open_by_key(src_sid)
+          tgt_ss = src_ss if tgt_sid == src_sid else gc.open_by_key(tgt_sid)
 
           geo_cache = {}
-          def get_cached_name(lat, lon):
-              key = (round(lat, 5), round(lon, 5))
-              if key not in geo_cache:
-                  geo_cache[key] = reverse_geocode(lat, lon, gmaps_key)
-              return geo_cache[key]
+          def loc_name(lat, lon):
+              k = (round(lat, 5), round(lon, 5))
+              if k not in geo_cache:
+                  geo_cache[k] = rev_geo(lat, lon, gkey)
+              return geo_cache[k]
 
-          # --- PART 1: SOURCE_TAB!SOURCE_RANGE -> TARGET_TAB!TARGET_START_CELL ---
-          if src_tab and src_range and tgt_tab and tgt_start_cell:
-              src_ws = src_ss.worksheet(src_tab)
-              raw_rows = src_ws.get(src_range, value_render_option="FORMATTED_VALUE")
-              shape = parse_bounded_shape(src_range)
+          # PART 1: SOURCE_TAB!SOURCE_RANGE -> TARGET_TAB!TARGET_START_CELL
+          s_tab = env("IN_SOURCE_TAB") or env("SOURCE_TAB")
+          s_rng = env("IN_SOURCE_RANGE") or env("SOURCE_RANGE")
+          t_tab = env("IN_TARGET_TAB") or env("TARGET_TAB")
+          t_cell = env("IN_TARGET_START_CELL") or env("TARGET_START_CELL")
 
-              if shape:
-                  total_rows, total_cols = shape
-              else:
-                  total_rows = len(raw_rows)
-                  total_cols = max((len(r) for r in raw_rows), default=0)
+          if s_tab and s_rng and t_tab and t_cell:
+              raw = src_ss.worksheet(s_tab).get(s_rng, value_render_option="FORMATTED_VALUE")
+              shp = parse_shape(s_rng)
+              nr, nc = shp if shp else (len(raw), max((len(r) for r in raw), default=0))
+              if nr > 0 and nc > 0:
+                  grid, count = [], 0
+                  for r in range(nr):
+                      rr = raw[r] if r < len(raw) else []
+                      out = []
+                      for c in range(nc):
+                          co = parse_coords(rr[c] if c < len(rr) else "")
+                          nm = loc_name(co[0], co[1]) if co else ""
+                          count += 1 if nm else 0
+                          out.append(nm)
+                      grid.append(out)
+                  sr, sc = parse_cell(t_cell)
+                  er, ec = sr + nr - 1, sc + nc - 1
+                  out_rng = f"{rowcol_to_a1(sr, sc)}:{rowcol_to_a1(er, ec)}"
+                  tws = get_ws(tgt_ss, t_tab, max(1000, er + 100), max(20, ec + 5))
+                  if tws.row_count < er or tws.col_count < ec:
+                      tws.resize(rows=max(tws.row_count, er + 100), cols=max(tws.col_count, ec + 5))
+                  tws.batch_clear([out_rng])
+                  tws.update(values=grid, range_name=out_rng, value_input_option="RAW")
+                  print(f"[Part 1] {s_tab}!{s_rng} -> {t_tab}!{out_rng} ({count} names).")
 
-              if total_rows > 0 and total_cols > 0:
-                  output_grid = []
-                  resolved_count = 0
-                  for r in range(total_rows):
-                      row_out = []
-                      raw_row = raw_rows[r] if r < len(raw_rows) else []
-                      for c in range(total_cols):
-                          val = raw_row[c] if c < len(raw_row) else ""
-                          coords = parse_coords(val)
-                          if not coords:
-                              row_out.append("")
-                              continue
-                          name = get_cached_name(coords[0], coords[1])
-                          if name:
-                              resolved_count += 1
-                          row_out.append(name)
-                      output_grid.append(row_out)
-
-                  start_row, start_col = parse_start_cell(tgt_start_cell)
-                  end_row = start_row + total_rows - 1
-                  end_col = start_col + total_cols - 1
-                  computed_range = (
-                      f"{rowcol_to_a1(start_row, start_col)}:{rowcol_to_a1(end_row, end_col)}"
-                  )
-
-                  tgt_ws = get_or_create_ws(
-                      tgt_ss, tgt_tab, rows=max(1000, end_row + 100), cols=max(20, end_col + 5)
-                  )
-                  if tgt_ws.row_count < end_row or tgt_ws.col_count < end_col:
-                      tgt_ws.resize(
-                          rows=max(tgt_ws.row_count, end_row + 100),
-                          cols=max(tgt_ws.col_count, end_col + 5),
-                      )
-
-                  tgt_ws.batch_clear([computed_range])
-                  tgt_ws.update(
-                      values=output_grid,
-                      range_name=computed_range,
-                      value_input_option="RAW",
-                  )
-                  provider = "Google Geocoding" if gmaps_key else "OpenStreetMap Nominatim"
-                  print(
-                      f"[Part 1 - {provider}] {src_tab}!{src_range} -> "
-                      f"{tgt_tab}!{computed_range} ({resolved_count} name(s) overwritten)."
-                  )
-              else:
-                  print(f"[Part 1] {src_tab}!{src_range} khali mila, overwrite skip kiya.")
-
-          # --- PART 2: Rain Forecast + Past History ---
-          if (os.environ.get("ENABLE_FORECAST_SYNC") or "true").strip().lower() not in ("true", "1", "yes"):
-              print("Forecast sync skipped (ENABLE_FORECAST_SYNC != true).")
+          # PART 2: Rain Forecast + Past History
+          if env("ENABLE_FORECAST_SYNC", "true").lower() not in ("true", "1", "yes"):
               raise SystemExit(0)
 
-          static_tab = (os.environ.get("FORECAST_STATIC_TAB") or "STATIC").strip()
-          daily_tab = (os.environ.get("DAILY_TARGET_TAB") or "Daily_Forecast").strip()
-          hourly_tab = (os.environ.get("HOURLY_TARGET_TAB") or "Hourly_Forecast").strip()
-          default_past = max(0, to_int(os.environ.get("DEFAULT_PAST_DAYS"), 30))
-          default_future = min(16, max(0, to_int(
+          def_past = max(0, to_int(env("DEFAULT_PAST_DAYS"), 30))
+          def_fut = min(16, max(0, to_int(env("DEFAULT_FUTURE_DAYS"), 16)))
+          st_ws = src_ss.worksheet(env("FORECAST_STATIC_TAB", "STATIC"))
+          st_rows = st_ws.get_all_values()
+          if len(st_rows) < 2:
+              print("STATIC tab empty.")
+              raise SystemExit(0)
+
+          hmap = {h.strip().upper(): i for i, h in enumerate(st_rows[0])}
+          c_uid = hmap.get("UNIQUE ID", hmap.get("UNIQUE_ID", 0))
+          c_loc = hmap.get("STATIC_LOC", 1)
+          c_past = hmap.get("MAX_PAST_DAYS", hmap.get("MAX_PAST"))
+          c_fut = hmap.get("MAX_FUTURE_DAYS", hmap.get("MAX_FUTURE"))
+          c_hp = hmap.get("HOURLY_PAST_DAYS")
+          c_hf = hmap.get("HOURLY_FUTURE_DAYS")
+          c_name = hmap.get("LOC_NAME", hmap.get("LOCATION_NAME"))
+          c_upd = hmap.get("LAST_UPDATED")
+          only_uid = env("IN_TARGET_UID")
+
+          targets = []
+          for ri, row in enumerate(st_rows[1:], start=2):
+              uid = row[c_uid].strip() if len(row) > c_uid else ""
+              co = parse_coords(row[c_loc] if len(row) > c_loc else "")
+              if not uid or not co or (only_uid and uid != only_uid):
+                  continue
+              dp = max(0, to_int(row[c_past] if c_past is not None and len(row) > c_past else "", def_past))
+              df = min(16, max(0, to_int(row[c_fut] if c_fut is not None and len(row) > c_fut else "", def_fut)))
+              hp = max(0, to_int(row[c_hp] if c_hp is not None and len(row) > c_hp else "", dp))
+              hf = min(16, max(0, to_int(row[c_hf] if c_hf is not None and len(row) > c_hf else "", df)))
+              enm = row[c_name].strip() if c_name is not None and len(row) > c_name else ""
+              targets.append((ri, uid, co[0], co[1], dp, df, hp, hf, enm))
+
+          if not targets:
+              print("No valid forecast rows.")
+              raise SystemExit(0)
+
+          d_ws = get_ws(src_ss, env("DAILY_TARGET_TAB", "Daily_Forecast"), 5000, 8)
+          h_ws = get_ws(src_ss, env("HOURLY_TARGET_TAB", "Hourly_Forecast"), 10000, 7)
+          t_ids = {t[1] for t in targets}
+          d_hdr = ["Row_ID", "UNIQUE ID", "Date", "Record_Type", "Rain_Chance_Pct", "Rain_mm", "Rain_Hours"]
+          h_hdr = ["Row_ID", "UNIQUE ID", "DateTime", "Record_Type", "Rain_Chance_Pct", "Rain_mm"]
+
+          od = d_ws.get_all_values()
+          oh = h_ws.get_all_values()
+          keep_d = [r for r in od[1:] if len(r) > 1 and r[1] not in t_ids] if len(od) > 1 else []
+          keep_h = [r for r in oh[1:] if len(r) > 1 and r[1] not in t_ids] if len(oh) > 1 else []
+          new_d, new_h, upds = [], [], []
+
+          for ri, uid, lat, lon, dp, df, hp, hf, enm in targets:
+              rp, rf = min(max(dp, hp), 92), max(df, hf)
+              if rp == 0 and rf == 0:
+                  continue
+              fd = get_json("https://api.open-meteo.com/v1/forecast", {
+                  "latitude": lat, "longitude": lon,
+                  "hourly": "precipitation_probability,precipitation",
+                  "daily": "precipitation_probability_max,precipitation_sum,precipitation_hours",
+                  "current": "precipitation",
+                  "past_days": rp, "forecast_days": rf, "timezone": "auto",
+              })
+              now = datetime.now(timezone(timedelta(seconds=fd.get("utc_offset_seconds", 0))))
+              today = now.date()
+              t_str = today.isoformat()
+              cur_raw = fd.get("current", {}).get("time", "")
+              cur_hr = (cur_raw[:13].replace("T", " ") + ":00") if len(cur_raw) >= 13 else now.strftime("%Y-%m-%d %H:00")
+
+              d_min, d_max = (today - timedelta(days=dp)).isoformat(), (today + timedelta(days=df - 1)).isoformat()
+              h_min, h_max = (today - timedelta(days=hp)).isoformat() + " 00:00", (today + timedelta(days=hf - 1)).isoformat() + " 23:00"
+              seen_d, seen_h = set(), set()
+
+              arch_days = max(dp if dp > 92 else 0, hp if hp > 92 else 0)
+              if arch_days > 0:
+                  a_start = max(date(1940, 1, 1), today - timedelta(days=arch_days))
+                  a_end = today - timedelta(days=93)
+                  if a_start <= a_end:
+                      ap = {"latitude": lat, "longitude": lon, "start_date": a_start.isoformat(), "end_date": a_end.isoformat(), "timezone": "auto"}
+                      if dp > 92:
+                          ap["daily"] = "precipitation_sum,precipitation_hours"
+                      if hp > 92:
+                          ap["hourly"] = "precipitation"
+                      ad = get_json("https://archive-api.open-meteo.com/v1/archive", ap, timeout=60)
+                      if dp > 92:
+                          x = ad.get("daily", {})
+                          ts = x.get("time", [])
+                          for d, mm, hr in zip(ts, x.get("precipitation_sum", [0] * len(ts)), x.get("precipitation_hours", [0] * len(ts))):
+                              if d_min <= d <= d_max and d not in seen_d:
+                                  seen_d.add(d)
+                                  new_d.append([f"{uid}_D_{d}", uid, d, "Past (Archive)", "", mm if mm is not None else 0, hr if hr is not None else 0])
+                      if hp > 92:
+                          x = ad.get("hourly", {})
+                          ts = x.get("time", [])
+                          for t, mm in zip(ts, x.get("precipitation", [0] * len(ts))):
+                              dt = t.replace("T", " ")
+                              if h_min <= dt <= h_max and dt not in seen_h:
+                                  seen_h.add(dt)
+                                  new_h.append([f"{uid}_H_{dt.replace(' ', '_').replace(':', '')}", uid, dt, "Past (Archive)", "", mm if mm is not None else 0])
+
+              if dp > 0 or df > 0:
+                  x = fd.get("daily", {})
+                  ts = x.get("time", [])
+                  for d, pr, mm, hr in zip(ts, x.get("precipitation_probability_max", [None] * len(ts)), x.get("precipitation_sum", [0] * len(ts)), x.get("precipitation_hours", [0] * len(ts))):
+                      if d_min <= d <= d_max and d not in seen_d:
+                          seen_d.add(d)
+                          rt = "Past" if d < t_str else ("Today" if d == t_str else "Forecast")
+                          new_d.append([f"{uid}_D_{d}", uid, d, rt, pr if pr is not None else "", mm if mm is not None else 0, hr if hr is not None else 0])
+
+              if hp > 0 or hf > 0:
+                  x = fd.get("hourly", {})
+                  ts = x.get("time", [])
+                  for t, pr, mm in zip(ts, x.get("precipitation_probability", [None] * len(ts)), x.get("precipitation", [0] * len(ts))):
+                      dt = t.replace("T", " ")
+                      if h_min <= dt <= h_max and dt not in seen_h:
+                          seen_h.add(dt)
+                          rt = "Past" if dt < cur_hr else ("Current" if dt == cur_hr else "Forecast")
+                          new_h.append([f"{uid}_H_{dt.replace(' ', '_').replace(':', '')}", uid, dt, rt, pr if pr is not None else "", mm if mm is not None else 0])
+
+              if c_name is not None and not enm:
+                  nm = loc_name(lat, lon)
+                  if nm:
+                      upds.append({"range": rowcol_to_a1(ri, c_name + 1), "values": [[nm]]})
+              if c_upd is not None:
+                  upds.append({"range": rowcol_to_a1(ri, c_upd + 1), "values": [[now.strftime("%Y-%m-%d %H:%M:%S")]]})
+              time.sleep(0.5)
+
+          write_all(d_ws, [d_hdr] + keep_d + new_d)
+          write_all(h_ws, [h_hdr] + keep_h + new_h)
+          if upds:
+              st_ws.batch_update(upds, value_input_option="RAW")
+          print(f"[Part 2] {len(targets)} loc(s): {len(new_d)} daily, {len(new_h)} hourly.")
+          EOF
+# END_OF_WORKFLOW
